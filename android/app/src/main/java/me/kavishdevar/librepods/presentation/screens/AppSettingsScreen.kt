@@ -193,6 +193,7 @@ fun AppSettingsScreen(
             enabled = state.isPremium
         )
 
+        me.kavishdevar.librepods.guard.GuardSettings(viewModel::setShowBottomSheetPopup)
         if (state.connectionSuccessful) {
             StyledToggle(
                 title = stringResource(R.string.widget),

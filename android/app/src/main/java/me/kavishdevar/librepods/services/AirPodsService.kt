@@ -152,6 +152,8 @@ object ServiceManager {
 
 // @Suppress("unused")
 class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeListener {
+    val guard by lazy { me.kavishdevar.librepods.guard.Guard(this) }
+    val muse by lazy { me.kavishdevar.librepods.guard.MuseShortcut(this) }
     var macAddress = ""
     var localMac = ""
     lateinit var aacpManager: AACPManager
@@ -281,16 +283,22 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             Log.d(TAG, "New address detected")
         }
 
+        override fun onGuardSignal(device: BLEManager.AirPodsStatus, db: Int, elapsed: Long,
+                                   status: Int, lid: Int, liveCase: Boolean) {
+            guard.verified(db, elapsed, device.isLeftInEar || device.isRightInEar,
+                device.leftBattery ?: -1, device.rightBattery ?: -1,
+                if (liveCase) device.caseBattery ?: -1 else -1,
+                (if (device.isLeftCharging) 1 else 0) + (if (device.isRightCharging) 2 else 0),
+                liveCase && device.isCaseCharging, status, lid)
+        }
+
         override fun onLidStateChanged(
             lidOpen: Boolean,
         ) {
             if (lidOpen) {
                 Log.d(TAG, "Lid opened")
-                showPopup(
-                    this@AirPodsService,
-                    getSharedPreferences("settings", MODE_PRIVATE).getString("name", "AirPods Pro")
-                        ?: "AirPods"
-                )
+                // The legacy callback includes a fabricated close after 2.5s
+                // of radio silence. The overlay uses fresh dock and battery data.
                 if (BluetoothConnectionManager.aacpSocket?.isConnected == true) return
                 val leftLevel = bleManager.getMostRecentStatus()?.leftBattery ?: 0
                 val rightLevel = bleManager.getMostRecentStatus()?.rightBattery ?: 0
@@ -544,11 +552,19 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         }
                     } else {
                         val currentMode = ancNotification.status
-                        val configByte = sharedPreferences.getInt("long_press_byte", 0b0111)
-                        val allowOffModeValue =
-                            aacpManager.controlCommandStatusList.find { it.identifier == AACPManager.Companion.ControlCommandIdentifiers.ALLOW_OFF_OPTION }
-                        val allowOffMode =
-                            allowOffModeValue?.value?.takeIf { it.isNotEmpty() }?.get(0) == 0x01.toByte() || sharedPreferences.getBoolean("off_listening_mode", true)
+                        // Both long presses share one raw-event bit. Preserve the buds' ANC cycle.
+                        val modes = aacpManager.controlCommandStatusList.find {
+                            it.identifier == AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE_CONFIGS
+                        }?.value?.firstOrNull()?.toInt()?.and(15)
+                        val configByte = modes?.takeIf { it != 0 }
+                            ?: sharedPreferences.getInt("long_press_byte", 0x0E)
+                        val allowOffMode = when (aacpManager.controlCommandStatusList.find {
+                            it.identifier == AACPManager.Companion.ControlCommandIdentifiers.ALLOW_OFF_OPTION
+                        }?.value?.firstOrNull()?.toInt()) {
+                            1 -> true
+                            2 -> false
+                            else -> sharedPreferences.getBoolean("off_listening_mode", true)
+                        }
                         val nextMode = getNextMode(currentMode = currentMode, configByte = configByte, allowOffMode)
 
                         aacpManager.sendControlCommand(
@@ -692,6 +708,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 //                    }
 
                 } else if (intent?.action == AirPodsNotifications.AIRPODS_DISCONNECTED) {
+                    guard.lost()
                     device = null
 //                    isConnectedLocally = false
                     popupShown = false
@@ -742,7 +759,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(connectionReceiver, deviceIntentFilter, RECEIVER_EXPORTED)
+            registerReceiver(connectionReceiver, deviceIntentFilter, RECEIVER_NOT_EXPORTED)
             registerReceiver(bluetoothReceiver, serviceIntentFilter, RECEIVER_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(
@@ -818,7 +835,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         return action != default
     }
 
-    fun setupStemActions() {
+    fun setupStemActions(restore: Boolean = false): Boolean {
         val singlePressDefault = StemAction.defaultActions[StemPressType.SINGLE_PRESS]
         val doublePressDefault = StemAction.defaultActions[StemPressType.DOUBLE_PRESS]
         val triplePressDefault = StemAction.defaultActions[StemPressType.TRIPLE_PRESS]
@@ -836,7 +853,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             isCustomAction(config.leftTriplePressAction, triplePressDefault) || isCustomAction(
                 config.rightTriplePressAction, triplePressDefault
             )
-        val longPressCustomized = isCustomAction(
+        val useMuse = !restore && muse.enabled && muse.unavailable() == null
+        val longPressCustomized = useMuse || isCustomAction(
             config.leftLongPressAction, longPressDefault
         ) || isCustomAction(
             config.rightLongPressAction, longPressDefault
@@ -845,12 +863,14 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             TAG,
             "Setting up stem actions: Single Press Customized: $singlePressCustomized, Double Press Customized: $doublePressCustomized, Triple Press Customized: $triplePressCustomized, Long Press Customized: $longPressCustomized"
         )
-        aacpManager.sendStemConfigPacket(
+        val sent = aacpManager.sendStemConfigPacket(
             singlePressCustomized,
             doublePressCustomized,
             triplePressCustomized,
             longPressCustomized,
         )
+        Log.i("LPMuse", "config right=$useMuse sent=$sent")
+        return sent
     }
 
     @ExperimentalEncodingApi
@@ -859,6 +879,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             @SuppressLint("MissingPermission")
             override fun onBatteryInfoReceived(batteryInfo: ByteArray) {
                 batteryNotification.setBattery(batteryInfo)
+                if (batteryInfo.size == 22) guard.battery(batteryNotification.getBattery())
                 sendBroadcast(Intent(AirPodsNotifications.BATTERY_DATA).apply {
                     putParcelableArrayListExtra("data", ArrayList(batteryNotification.getBattery()))
                     setPackage(packageName)
@@ -888,6 +909,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             }
 
             override fun onEarDetectionReceived(earDetection: ByteArray) {
+                guard.ear(earDetection)
                 sendBroadcast(Intent(AirPodsNotifications.EAR_DETECTION_DATA).apply {
                     val list = earDetectionNotification.status
                     val bytes = ByteArray(2)
@@ -1082,10 +1104,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
             override fun onProximityKeysReceived(proximityKeys: ByteArray) {
                 val keys = aacpManager.parseProximityKeysResponse(proximityKeys)
-                Log.d("AirPodsParser", "Proximity keys: $keys")
+                // Pairing material stays in the original private preferences.
                 sharedPreferences.edit {
                     for (key in keys) {
-                        Log.d("AirPodsParser", "Proximity key: ${key.key.name} = ${key.value}")
+                        // No key material in diagnostics.
                         putString(key.key.name, Base64.encode(key.value))
                     }
                 }
@@ -1093,7 +1115,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
             override fun onStemPressReceived(stemPress: ByteArray) {
 
-                val (stemPressType, bud) = aacpManager.parseStemPressResponse(stemPress)
+                val (stemPressType, bud) = runCatching { aacpManager.parseStemPressResponse(stemPress) }
+                    .getOrNull() ?: return
 
                 Log.d(
                     "AirPodsParser",
@@ -1101,6 +1124,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 )
                 if (cameraActive && config.cameraAction != null && stemPressType == config.cameraAction) {
                         Runtime.getRuntime().exec(arrayOf("su", "-c", "input keyevent 27"))
+                } else if (stemPressType == StemPressType.LONG_PRESS &&
+                    bud == AACPManager.Companion.StemPressBudType.RIGHT && muse.enabled) {
+                    guard.run(Runnable {
+                        if (guard.isOnline() && !muse.trigger(fromStem = true)) {
+                            getActionFor(bud, stemPressType)?.let { runCatching { executeStemAction(it) } }
+                        }
+                    })
                 } else {
                     val action = getActionFor(bud, stemPressType)
                     Log.d("AirPodsParser", "$bud $stemPressType action: $action")
@@ -1598,6 +1628,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     private fun logPacket(packet: ByteArray, @Suppress("SameParameterValue") source: String) {
+        if (!BuildConfig.DEBUG) return
         val packetHex = packet.joinToString(" ") { "%02X".format(it) }
         val logEntry = "$source: $packetHex"
 
@@ -1774,13 +1805,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         )
 
         val notification = NotificationCompat.Builder(this, "background_service_status")
-            .setSmallIcon(R.drawable.airpods).setContentTitle("Background Service Running")
-            .setContentText("Useless notification, disable it by clicking on it.")
+            .setSmallIcon(R.drawable.airpods).setContentTitle("LibrePods 守护版")
+            .setContentText("正在保持耳机连接，轻点可调整通知设置")
             .setContentIntent(pendingIntentNotifDisable).setCategory(Notification.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW).setOngoing(true).build()
 
         try {
-            startForeground(1, notification)
+            guard.attach(notification)
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -2210,7 +2241,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private fun resToUri(resId: Int): Uri? {
         return try {
             Uri.Builder().scheme(ContentResolver.SCHEME_ANDROID_RESOURCE)
-                .authority("me.kavishdevar.librepods")
+                .authority(packageName)
                 .appendPath(applicationContext.resources.getResourceTypeName(resId))
                 .appendPath(applicationContext.resources.getResourceEntryName(resId)).build()
         } catch (_: Resources.NotFoundException) {
@@ -2357,7 +2388,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     device.METADATA_MANUFACTURER_NAME,
                     instance.model.manufacturer.toByteArray()
                 ) && SystemApisUtils.setMetadata(
-                    device, device.METADATA_COMPANION_APP, "me.kavishdevar.librepods".toByteArray()
+                    device, device.METADATA_COMPANION_APP, packageName.toByteArray()
                 ) && SystemApisUtils.setMetadata(
                     device,
                     device.METADATA_UNTETHERED_CASE_LOW_BATTERY_THRESHOLD,
@@ -2393,6 +2424,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 intent.getParcelableExtra("android.bluetooth.device.extra.DEVICE") as BluetoothDevice?
             }
             val action = intent.action
+            if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val bt = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)
+                if (bt == BluetoothAdapter.STATE_TURNING_OFF || bt == BluetoothAdapter.STATE_OFF) {
+                    ServiceManager.getService()?.guard?.radioStopped()
+                }
+            }
             val context = context?.applicationContext
             val name = context?.getSharedPreferences("settings", MODE_PRIVATE)
                 ?.getString("name", bluetoothDevice?.name)
@@ -2402,7 +2439,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
                 if (BluetoothDevice.ACTION_ACL_CONNECTED == action) {
                     if (bluetoothDevice.uuids?.contains(uuid) == true) {
-                        val intent = Intent(AirPodsNotifications.AIRPODS_CONNECTION_DETECTED)
+                        val intent = Intent(AirPodsNotifications.AIRPODS_CONNECTION_DETECTED).setPackage(context?.packageName)
                         intent.putExtra("name", name)
                         intent.putExtra("device", bluetoothDevice)
                         context?.sendBroadcast(intent)
@@ -2415,7 +2452,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     val matchedByMac = savedMac.isNotEmpty() && bluetoothDevice.address == savedMac
                     val matchedByUuid = bluetoothDevice.uuids?.contains(uuid) == true
                     if (matchedByUuid || matchedByMac) {
-                        val intent = Intent(AirPodsNotifications.AIRPODS_CONNECTION_DETECTED)
+                        val intent = Intent(AirPodsNotifications.AIRPODS_CONNECTION_DETECTED).setPackage(context?.packageName)
                         intent.putExtra("name", name)
                         intent.putExtra("device", bluetoothDevice)
                         context?.sendBroadcast(intent)
@@ -2670,6 +2707,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         }
 
                         BluetoothConnectionManager.aacpSocket = socket
+                        guard.connected(device)
                         BluetoothConnectionManager.attSocket = attSocket
 
                         // Create AirPodsInstance from stored config if available
@@ -2792,7 +2830,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                                 aacpManager.receivePacket(data)
 
                                 if (!isHeadTrackingData(data)) {
-                                    Log.d("AirPodsData", "Data received: $formattedHex")
+                                    if (BuildConfig.DEBUG) Log.d("AirPodsData", "Data received: $formattedHex")
                                     logPacket(data, "AirPods")
                                 }
 
@@ -3102,6 +3140,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
+        if (guard.isOnline() && muse.enabled) runCatching { setupStemActions(restore = true) }
+        guard.destroy()
+        ServiceManager.setService(null)
         clearPacketLogs()
         Log.d(TAG, "Service stopped is being destroyed for some reason!")
 

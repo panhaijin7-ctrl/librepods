@@ -69,6 +69,8 @@ class BLEManager(private val context: Context) {
         fun onDeviceStatusChanged(device: AirPodsStatus, previousStatus: AirPodsStatus?)
         fun onBroadcastFromNewAddress(device: AirPodsStatus)
         fun onLidStateChanged(lidOpen: Boolean)
+        fun onGuardSignal(device: AirPodsStatus, db: Int, elapsed: Long,
+                          status: Int, lid: Int, liveCase: Boolean) {}
         fun onEarStateChanged(device: AirPodsStatus, leftInEar: Boolean, rightInEar: Boolean)
         fun onBatteryChanged(device: AirPodsStatus)
         fun onDeviceDisappeared()
@@ -171,12 +173,16 @@ class BLEManager(private val context: Context) {
 
             mScanCallback = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
+                    processedAddresses.clear()
                     processScanResult(result)
                 }
 
                 override fun onBatchScanResults(results: List<ScanResult>) {
                     processedAddresses.clear()
-                    for (result in results) {
+                    // HyperOS delivers sparse batches. Keep the latest sample per address,
+                    // in timestamp order, rather than consuming a stale first sample.
+                    for (result in results.sortedByDescending { it.timestampNanos }
+                        .distinctBy { it.device.address }.asReversed()) {
                         processScanResult(result)
                     }
                 }
@@ -285,6 +291,14 @@ class BLEManager(private val context: Context) {
             deviceStatusMap[address] = parsedStatus
 
             airPodsStatusListener?.let { listener ->
+                // Only verified packets arrive here. Use their actual scan timestamp, not the UI refresh time.
+                // The normal UI is allowed to cache a last case value. A lid
+                // transition must refer to the current advertisement only.
+                val liveCase = if (decryptedData?.size == 16) {
+                    (decryptedData[3].toInt() and 0x7f) in 0..100
+                } else (manufacturerData[7].toInt() and 0x0f) != 0x0f
+                listener.onGuardSignal(parsedStatus, result.rssi, result.timestampNanos / 1_000_000L,
+                    manufacturerData[5].toInt() and 0xff, manufacturerData[8].toInt() and 0x0f, liveCase)
                 if (previousStatus == null) {
                     listener.onBroadcastFromNewAddress(parsedStatus)
                     Log.d(TAG, "New AirPods device detected: $address")
@@ -299,7 +313,7 @@ class BLEManager(private val context: Context) {
                         listener.onDeviceStatusChanged(parsedStatus, previousStatus)
                     }
 
-                    if (parsedStatus.lidOpen != previousStatus.lidOpen) {
+                    if (parsedStatus.lidOpen != currentGlobalLidState) {
                         val previousGlobalState = currentGlobalLidState
                         currentGlobalLidState = parsedStatus.lidOpen
 

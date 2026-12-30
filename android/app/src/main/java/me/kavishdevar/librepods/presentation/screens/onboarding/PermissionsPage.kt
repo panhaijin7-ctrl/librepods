@@ -324,14 +324,17 @@ fun PermissionsPage(
                     )
                 }
                 FilledIconButton(
-                    onClick = onForward,
+                    onClick = {
+                        if (bluetoothPermissionsState.allPermissionsGranted) onForward()
+                        else bluetoothPermissionsState.launchMultiplePermissionRequest()
+                    },
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .size(
                             IconButtonDefaults.mediumContainerSize(IconButtonDefaults.IconButtonWidthOption.Narrow)
                         ),
                     shape = IconButtonDefaults.mediumRoundShape,
-                    enabled = bluetoothPermissionsState.allPermissionsGranted
+                    enabled = true
                 ) {
                     Icon(
                         Icons.AutoMirrored.Default.ArrowForward,

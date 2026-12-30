@@ -108,6 +108,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        me.kavishdevar.librepods.services.ServiceManager.getService()?.guard?.foreground()
+    }
+
     override fun onDestroy() {
         try {
             unbindService(serviceConnection)

@@ -6,7 +6,7 @@ val appVersionCode = rootProject.extra["appVersionCode"] as Int
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
-    alias(libs.plugins.aboutLibraries)
+    // Dependency notices are pinned to v1.0.4.
 //    alias(libs.plugins.hilt)
     id("kotlin-parcelize")
 }
@@ -48,15 +48,16 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "me.kavishdevar.librepods"
+        applicationId = "me.kavishdevar.librepods.guard"
+        versionNameSuffix = "-guard.4"
         targetSdk = 37
-        versionCode = appVersionCode
+        versionCode = appVersionCode + 3
         versionName = appVersionName
     }
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
             )
@@ -159,14 +160,6 @@ dependencies {
     implementation(libs.androidx.navigation3.runtime)
     implementation(libs.androidx.lifecycle.viewmodel.navigation3)
     implementation(libs.androidx.navigationevent)
-}
-
-aboutLibraries {
-    export {
-        prettyPrint = true
-        excludeFields = listOf("generated")
-        outputFile = file("src/main/res/raw/aboutlibraries.json")
-    }
 }
 
 val rootModuleDir = rootProject.file("../root-module-manual")

@@ -47,6 +47,14 @@ fun PrivacyPolicyPage(
             )
 
             Text(
+                text = "守护版 · 本地数据说明",
+                style = MaterialTheme.typography.titleLarge
+            )
+            Text(
+                text = "这是基于 LibrePods 1.0.4 的非官方个人版。附近寻找只使用已配对耳机的蓝牙信号。授权使用期间定位后，守护服务可在连接和断开时记录手机位置，只在本机加密保存最近一个点。可随时关闭并清除。以下为原项目的说明。",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Text(
                 text = "Overview",
                 style = MaterialTheme.typography.titleLarge
             )
